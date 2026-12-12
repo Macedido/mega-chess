@@ -2148,7 +2148,24 @@ function openSettings() {
     <label class="tg">Alto contraste <input type="checkbox" id="s4" ${settings.contrast ? 'checked' : ''}></label>
     <div class="range"><label for="mv" style="min-width:120px">Música</label><input type="range" id="mv" min="0" max="1" step="0.05" value="${settings.music}"></div>
     <p class="small muted">A música toca quando o SPREAD está no tabuleiro.</p>
+    <div class="field" style="margin-top:14px"><label for="rcode">Código</label><div style="display:flex;gap:8px"><input id="rcode" maxlength="24" placeholder="Digite um código" autocomplete="off" style="flex:1;text-transform:uppercase"><button class="btn" id="rgo">Resgatar</button></div></div>
     <div class="row2"><button class="btn pri" id="sok">Pronto</button></div>`);
+  const redeem = async () => {
+    const code = m.q('#rcode').value.trim();
+    if (!code) return toast('Digite um código');
+    if (!HAS_SERVER) return toast('Precisa de internet para resgatar');
+    if (!(await ensureProfile())) return;
+    try {
+      const r = await fetch(CFG.url + '/functions/v1/mega-redeem', { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: CFG.key, Authorization: 'Bearer ' + CFG.key }, body: JSON.stringify({ token: me.token, code }) });
+      const j = await r.json();
+      if (!r.ok) return toast(j.error || 'Código inválido');
+      if (me.profile) { me.profile.owned = j.owned; store.set('profile', me.profile); }
+      m.q('#rcode').value = ''; SFX.win(); toast(`Código resgatado! ${j.added} itens liberados`, 3500);
+      if (typeof refreshMe === 'function') refreshMe();
+    } catch (_) { toast('Sem conexão com o servidor'); }
+  };
+  m.q('#rgo').onclick = redeem;
+  m.q('#rcode').onkeydown = e => { if (e.key === 'Enter') redeem(); };
   m.q('#sv').oninput = e => { settings.sfx = +e.target.value; applySettings(); };
   m.q('#sv').onchange = () => SFX.move();
   m.q('#mv').oninput = e => { settings.music = +e.target.value; applySettings(); };
@@ -2616,6 +2633,7 @@ let game = null;
 function startGame(g) {
   if (game) game.destroy();
   game = g;
+  if (g.bot && HAS_SERVER && me.token) g.tix = botApi('start', { bot: g.bot.id, mode: g.bot.mode }).then(r => r.ticket).catch(() => null);
   $('#game').classList.add('on');
   $('#game').classList.toggle('hyper', g.kind === 'hyper');
   document.body.style.overflow = 'hidden';
@@ -2658,7 +2676,37 @@ function capturedBy(b, color) {
   for (const t in start) for (let i = cnt[t]; i < start[t]; i++) out.push(t);
   return out;
 }
+async function botApi(action, body) {
+  const r = await fetch(CFG.url + '/functions/v1/mega-bot', { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: CFG.key, Authorization: 'Bearer ' + CFG.key }, body: JSON.stringify(Object.assign({ action, token: me.token }, body)) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'Erro');
+  return j;
+}
+// paga MEGA COINS pela partida contra bot e mostra no resultado
+function botReward(g, res) {
+  if (!g || !g.bot || g.paid) return;
+  g.paid = true;
+  const show = (html, tries = 0) => {
+    if (g.dead) return;
+    const el = g.rm && g.rm.q('#rc');
+    if (el) el.innerHTML = html;
+    else if (tries < 15) setTimeout(() => show(html, tries + 1), 300);
+  };
+  if (!HAS_SERVER) return;
+  if (!me.token || !g.tix) return show('<span class="small muted">Crie um perfil (jogue online uma vez) para ganhar MEGA COINS contra os bots.</span>');
+  g.tix.then(t => t ? botApi('claim', { ticket: t, res }) : Promise.reject(new Error('Sem conexão')))
+    .then(r => {
+      if (r.coins) {
+        SFX.win();
+        if (me.profile) { me.profile.coins = r.total; me.profile.xp = (me.profile.xp || 0) + r.xp; store.set('profile', me.profile); }
+        show(`<span class="coin" style="font-size:20px"><i></i>+${r.coins} MEGA COINS</span> <span class="small muted">· +${r.xp} XP · ${r.left} partidas pagas restantes hoje</span>`);
+        toast(`+${r.coins} MEGA COINS`, 2500);
+      } else show(`<span class="small muted">${esc(r.note || '')}</span>`);
+    })
+    .catch(e => show(`<span class="small muted">${esc(e.message)}</span>`));
+}
 function recordBotResult(mode, opp, res, reason) {
+  botReward(game, res === 'w' ? 'w' : res === 'l' ? 'l' : 'd');
   const bs = store.get('botStats', { w: 0, l: 0, d: 0 });
   bs[res === 'w' ? 'w' : res === 'l' ? 'l' : 'd']++;
   store.set('botStats', bs);
@@ -2710,7 +2758,7 @@ function engine(type, payload) {
 // ============================== MODO NORMAL ==============================
 function NormalGame(o) {
   const online = !!o.match;
-  const g = { kind: 'normal', flip: false };
+  const g = { kind: 'normal', flip: false, bot: !o.match && o.bot ? { id: o.bot.id, mode: 'normal' } : null };
   const armies = o.match ? ((o.match.state && o.match.state.armies) || {}) : { w: o.myColor === 'w' ? o.army : o.bot.army, b: o.myColor === 'b' ? o.army : o.bot.army };
   let s = C.newState(armies.w, armies.b), san = [], moves = [], last = null, sel = -1, targets = [], result = null;
   let myColor = o.myColor, clock = null, botBusy = false, viewPly = null, evals = null, timer = null;
@@ -3104,7 +3152,7 @@ function spreadThink(s, opts) {
 }
 
 function SpreadGame(o) {
-  const g = { kind: 'normal', flip: false };
+  const g = { kind: 'normal', flip: false, bot: { id: o.bot.id, mode: 'spread' } };
   const myColor = o.myColor, spreadSide = o.spreadSide;
   let s = SV.newGame(spreadSide), sel = -1, targets = [], last = null, log = [], result = null, busy = false, timer = 0;
   let top, bot, el, cells = [], pcs = new Map(), layer;
@@ -3251,7 +3299,7 @@ function SpreadGame(o) {
 // ============================== HYPERCHESS ==============================
 function HyperGame(o) {
   const online = !!o.match;
-  const g = { kind: 'hyper', flip: false };
+  const g = { kind: 'hyper', flip: false, bot: !o.match && o.bot ? { id: o.bot.id, mode: 'hyper' } : null };
   let h, myColor = o.myColor, match = o.match || null, watch = null, raf = 0, botTimer = 0, nextThink = 0;
   let sel = -1, targets = [], arm = null, result = null, busy = false, oppOnline = true, lastSeq = -1, lastClaim = 0, botLoad;
   let top, bot, mTop, mBot;
